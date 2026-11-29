@@ -150,8 +150,9 @@ public abstract class KafkaSourceConnectorBase extends SourceConnector {
 						connectorProperties.put(k, ((Integer) v).toString());
 					} else if (v instanceof Long) {
 						connectorProperties.put(k, ((Long) v).toString());
-					} else if (Strings.CS.equals("java.util.Collections$EmptyList", v.getClass().getName())) {
-						connectorProperties.put(k, "");
+					} else if (v instanceof List<?> list) {
+						// An empty LIST default is Collections.emptyList() or List.of(), depending on the Kafka version
+						connectorProperties.put(k, String.join(",", list.stream().map(String::valueOf).toList()));
 					} else {
 						connectorProperties.put(k, (String) v);
 					}
