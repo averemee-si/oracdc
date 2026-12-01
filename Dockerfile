@@ -24,14 +24,19 @@
 #
 
 ARG    MVN_BASE="https://repo1.maven.org/maven2"
+ARG    KAFKA_VERSION=4.4.0
+ARG    SCALA_VERSION=2.13
 ARG    LZ4_VERSION=1.11.4
+ARG    SNAPPY_VERSION=1.1.10.10
+ARG    EXPORTER_VERSION=0.20.0
 
 #
 # Kafka Connect plugins, one uber jar each: schema registry converters (Apicurio, Confluent;
 # Avro, Protobuf) and the Strimzi Kubernetes config providers.
 # Versions and contents: connect-plugins/pom.xml
 #
-FROM   maven:3.9.11-eclipse-temurin-25 AS build-connect-plugins
+# the jars are platform independent: build them natively, not under emulation
+FROM   --platform=$BUILDPLATFORM maven:3.9.11-eclipse-temurin-25 AS build-connect-plugins
 COPY   connect-plugins /build
 COPY   licenses/Confluent-Community-License /licenses/
 RUN    cd /build \
@@ -39,43 +44,73 @@ RUN    cd /build \
        && mkdir /out \
        && find . -path './*/*/target/*.jar' ! -name 'original-*' -exec cp {} /out \;
 
+#
+# Apache Kafka, ready to copy: downloaded, its SHA-512 checked, unpacked, and its libs patched.
+# Built natively ($BUILDPLATFORM): Ubuntu 26.04's GNU tar calls openat2(), which Rosetta does not
+# implement for x86-64 programs, so unpacking in an emulated linux/amd64 stage on Apple silicon fails
+# ("Cannot mkdir: Function not implemented", https://github.com/orbstack/orbstack/issues/2588).
+# The distribution is jars and scripts, the same for every platform.
+#
+FROM   --platform=$BUILDPLATFORM eclipse-temurin:25-jre AS kafka-dist
+ARG    MVN_BASE
+ARG    KAFKA_VERSION
+ARG    SCALA_VERSION
+ARG    LZ4_VERSION
+ARG    SNAPPY_VERSION
+ARG    EXPORTER_VERSION
+ARG    KAFKA_FILENAME=kafka_${SCALA_VERSION}-${KAFKA_VERSION}.tgz
+RUN    set -eux && apt-get update && apt-get --yes install wget \
+       && cd /tmp \
+       && wget -q "https://dlcdn.apache.org/kafka/${KAFKA_VERSION}/${KAFKA_FILENAME}" \
+       && wget -q "https://downloads.apache.org/kafka/${KAFKA_VERSION}/${KAFKA_FILENAME}.sha512" \
+       && echo "$(cut -d: -f2 ${KAFKA_FILENAME}.sha512 | tr -d ' \n' | tr 'A-F' 'a-f')  ${KAFKA_FILENAME}" | sha512sum -c - \
+       && tar xfz ${KAFKA_FILENAME} -C /opt \
+       && cd /opt/kafka_${SCALA_VERSION}-${KAFKA_VERSION}/libs \
+# GHSA-47qp-hqvx-6r3f/GHSA-2r2c-cx56-8933
+       && rm -f jline-*.jar \
+# CVE-2026-93451/CVE-2026-108106
+       && rm -f snappy-java*.jar \
+       && wget -q "${MVN_BASE}/org/xerial/snappy/snappy-java/${SNAPPY_VERSION}/snappy-java-${SNAPPY_VERSION}.jar" \
+# CVE-2026-106451/CVE-2026-59949/CVE-2026-106452/CVE-2026-106450/CVE-2026-106453
+       && rm -f lz4-java*.jar \
+       && wget -q "${MVN_BASE}/at/yawk/lz4/lz4-java/${LZ4_VERSION}/lz4-java-${LZ4_VERSION}.jar" \
+       && mkdir -p /opt/jmx && cd /opt/jmx \
+       && wget -q "${MVN_BASE}/io/prometheus/jmx/jmx_prometheus_javaagent/${EXPORTER_VERSION}/jmx_prometheus_javaagent-${EXPORTER_VERSION}.jar"
+
 FROM   eclipse-temurin:25-jre
 LABEL  maintainer="oracle@a2.solutions"
 LABEL  vendor="A2 Rešitve d.o.o."
-LABEL  version="2.15.7"
-LABEL  release="2.15.7"
+LABEL  version="2.15.7.1"
+LABEL  release="2.15.7.1"
 LABEL  name="oracdc: Oracle RDBMS CDC and data streaming"
 LABEL  summary="oracdc and all dependencies for optimal work. When started, it will run the Kafka Connect framework in distributed mode."
 
-ARG    MVN_BASE
-ARG    LZ4_VERSION
+ARG    KAFKA_VERSION
+ARG    SCALA_VERSION
+ARG    EXPORTER_VERSION
 
-RUN    set -eux && apt-get update && apt-get --yes dist-upgrade && apt-get --yes install netcat-traditional tzdata bash wget adduser 
+RUN    set -eux && apt-get update && apt-get --yes dist-upgrade && apt-get --yes install netcat-traditional tzdata bash adduser 
 RUN    addgroup kafka && adduser --uid 1001 --ingroup kafka kafka
 ENV    JAVA_HOME=/opt/java/openjdk 
 ARG    BASEDIR=/opt
 
-ARG    KAFKA_VERSION=4.4.0
-ARG    SCALA_VERSION=2.13
-ARG    KAFKA_FILENAME=kafka_${SCALA_VERSION}-${KAFKA_VERSION}.tgz
 ENV    KAFKA_HOME=${BASEDIR}/kafka
 ENV    PATH=${PATH}:${KAFKA_HOME}/bin:${KAFKA_HOME}/connect/bin
 ENV    PROPS_FILE=${KAFKA_HOME}/config/oracdc-distributed.properties
 ENV    KAFKA_OPTS="--enable-native-access=ALL-UNNAMED -Dmaverick.log.nothread=true -Dmaverick.log.console=true -Dmaverick.log.console.level=ERROR"
-RUN    wget -q "https://dlcdn.apache.org/kafka/${KAFKA_VERSION}/${KAFKA_FILENAME}" -O "/tmp/${KAFKA_FILENAME}" \
-       && tar xvfz /tmp/${KAFKA_FILENAME} -C ${BASEDIR} \
-       && rm /tmp/${KAFKA_FILENAME} \
-       && ln -s ${BASEDIR}/kafka_${SCALA_VERSION}-${KAFKA_VERSION} ${KAFKA_HOME} \
+COPY   --from=kafka-dist --chown=kafka:kafka /opt/kafka_${SCALA_VERSION}-${KAFKA_VERSION} ${BASEDIR}/kafka_${SCALA_VERSION}-${KAFKA_VERSION}
+RUN    ln -s ${BASEDIR}/kafka_${SCALA_VERSION}-${KAFKA_VERSION} ${KAFKA_HOME} \
        && mkdir -p ${KAFKA_HOME}/connect/lib \
        && mkdir -p ${KAFKA_HOME}/connect/bin \
        && mkdir -p ${KAFKA_HOME}/connect/jmx \
-       && chown -R kafka:kafka ${BASEDIR}/kafka_${SCALA_VERSION}-${KAFKA_VERSION} ${KAFKA_HOME}
+       && chown -h kafka:kafka ${KAFKA_HOME} \
+       && chown -R kafka:kafka ${KAFKA_HOME}/connect
 # BouncyCastle signed jars
 ARG    BC_VERSION="jdk18on-1.87"
 COPY   target/lib/bcprov-${BC_VERSION}.jar ${KAFKA_HOME}/libs
 COPY   target/lib/bcpkix-${BC_VERSION}.jar ${KAFKA_HOME}/libs
 COPY   target/lib/bcutil-${BC_VERSION}.jar ${KAFKA_HOME}/libs
-ARG    ORACDC_VERSION=2.15.7
+ARG    ORACDC_VERSION=2.15.7.1
 ARG    ORACDC_FILENAME=oracdc-kafka-${ORACDC_VERSION}-standalone.jar
 COPY   target/${ORACDC_FILENAME} ${KAFKA_HOME}/connect/lib
 COPY   config/connect-log4j.properties ${KAFKA_HOME}/config
@@ -98,20 +133,6 @@ RUN    mkdir ${KAFKA_HOME}/logs
 RUN    touch ${KAFKA_HOME}/logs/connect.log
 COPY   LICENSE* ${BASEDIR}/oracdc
 COPY   licenses/* ${BASEDIR}/oracdc/licenses
-# GHSA-47qp-hqvx-6r3f/GHSA-2r2c-cx56-8933 BEGIN
-RUN    rm -f ${KAFKA_HOME}/libs/jline-*.jar
-# GHSA-47qp-hqvx-6r3f/GHSA-2r2c-cx56-8933 END
-# CVE-2026-93451/CVE-2026-108106 BEGIN
-ARG    SNAPPY=1.1.10.10
-RUN    cd ${KAFKA_HOME}/libs \
-       && rm -f snappy-java*.jar \
-       && wget -q "${MVN_BASE}/org/xerial/snappy/snappy-java/${SNAPPY}/snappy-java-${SNAPPY}.jar"
-# CVE-2026-93451/CVE-2026-108106 END
-# CVE-2026-106451/CVE-2026-59949/CVE-2026-106452/CVE-2026-106450/CVE-2026-106453 BEGIN
-RUN    cd ${KAFKA_HOME}/libs \
-       && rm -f lz4-java*.jar \
-       && wget -q "${MVN_BASE}/at/yawk/lz4/lz4-java/${LZ4_VERSION}/lz4-java-${LZ4_VERSION}.jar"
-# CVE-2026-106451/CVE-2026-59949/CVE-2026-106452/CVE-2026-106450/CVE-2026-106453 END
 RUN    echo "" > ${PROPS_FILE} \
        && echo "offset.flush.interval.ms=10000" >> ${PROPS_FILE} \
        && echo "offset.flush.timeout.ms=5000" >> ${PROPS_FILE} \
@@ -132,11 +153,8 @@ RUN    echo "#! /bin/sh" > ${CHECKER_CMD} \
        && echo "java -cp \${ORACDC_JAR} solutions.a2.cdc.oracle.utils.OracleSetupCheck \"\$@\"" >> ${CHECKER_CMD} \
        && chmod +x ${CHECKER_CMD}
 
-ARG    EXPORTER_VERSION=0.20.0
 ARG    EXPORTER_FILE=jmx_prometheus_javaagent-${EXPORTER_VERSION}.jar
-RUN    cd ${KAFKA_HOME}/connect/jmx \
-       && wget -q "${MVN_BASE}/io/prometheus/jmx/jmx_prometheus_javaagent/${EXPORTER_VERSION}/${EXPORTER_FILE}" \
-          -O ${EXPORTER_FILE}
+COPY   --from=kafka-dist --chown=kafka:kafka /opt/jmx/${EXPORTER_FILE} ${KAFKA_HOME}/connect/jmx/${EXPORTER_FILE}
 
 ARG    EXPORTER_CONFIG=${KAFKA_HOME}/connect/jmx/connect.yaml
 RUN    echo "---" > ${EXPORTER_CONFIG} \
